@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Every Transformer Is Quadratic. SubQ Claims It Isn't.</title>
+<meta name="description" content="A field map of efficient attention architectures, and why content dependent selection might finally break the trilemma.">
+<meta name="author" content="Han HELOIR YAN">
+<style>
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  max-width: 740px;
+  margin: 40px auto;
+  padding: 0 24px;
+  line-height: 1.6;
+  color: #292929;
+  background: #fff;
+}
+h1 { font-size: 36px; font-weight: 700; line-height: 1.2; margin-bottom: 12px; }
+h2 { font-size: 22px; font-weight: 600; margin-top: 36px; margin-bottom: 14px; }
+h3 { font-size: 18px; font-weight: 600; margin-top: 28px; margin-bottom: 10px; }
+p { margin-bottom: 18px; font-size: 18px; }
+img { max-width: 100%; height: auto; display: block; margin: 24px auto; }
+a { color: #1a73e8; text-decoration: none; }
+a:hover { text-decoration: underline; }
+hr { border: none; border-top: 1px solid #e0e0e0; margin: 32px 0; }
+ul, ol { margin-bottom: 18px; padding-left: 28px; }
+li { font-size: 18px; margin-bottom: 8px; }
+code { font-family: "SFMono-Regular", Menlo, monospace; background: #f4f4f4; padding: 2px 6px; border-radius: 3px; font-size: 0.92em; }
+blockquote { border-left: 3px solid #ddd; padding-left: 16px; margin-left: 0; color: #555; }
+</style>
+</head>
+<body>
+<h1 id="every-transformer-is-quadratic.-subq-claims-it-isnt.">Every
+Transformer Is Quadratic. SubQ Claims It Isn’t.</h1>
+<h2
+id="a-field-map-of-efficient-attention-architectures-and-why-content-dependent-selection-might-finally-break-the-trilemma">A
+field map of efficient attention architectures, and why content
+dependent selection might finally break the trilemma</h2>
+<hr />
+<p>You ship a model with a 1 million token context window. Production
+traffic looks fine at 50K. At 200K, latency doubles. At 800K, the GPU
+bill triples. By 1M, you are debating whether to break the request into
+chunks because the math says one forward pass is no longer worth
+doing.</p>
+<p>This is not a configuration issue. Every transformer since 2017 pays
+the same tax: attention compute scales with the square of context
+length. Doubling tokens quadruples the work. The wall is in the
+architecture itself.</p>
+<p>On May 5, 2026, a Miami startup called Subquadratic claimed they had
+walked through it. Their model, SubQ, advertises a 12 million token
+context window with linear scaling and no obvious trade off in
+capability. Reported numbers include a 52x wall clock speedup over
+FlashAttention 2 at one million tokens, and parity with Claude Opus 4.6
+on RULER.</p>
+<p>This article is a field map. What came before. Why each prior
+approach made the compromises it did. What would have to be true for
+SubQ’s claim to hold.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-01.png"
+alt="The Quadratic Wall" />
+<figcaption aria-hidden="true">The Quadratic Wall</figcaption>
+</figure>
+<h2 id="before-we-start">Before we start! 🦸🏻‍♀️</h2>
+<p>If this helps you ship better AI systems:</p>
+<ul>
+<li>👏 Clap 50 times (yes, you can!). Medium’s algorithm favors this,
+increasing visibility to others who then discover the article.</li>
+<li>🔔 Follow me on <a href="https://medium.com/@han.heloir">Medium</a>,
+<a href="https://www.linkedin.com/in/hanheloiryan/">LinkedIn</a>, and <a
+href="https://medium.com/@han.heloir/about">subscribe</a> to get my
+latest article.</li>
+</ul>
+<h2 id="tldr">TL;DR</h2>
+<ul>
+<li>Every transformer since 2017 pays an O(n²) attention cost. Doubling
+context quadruples compute. The wall has been the central architectural
+constraint of the field for nine years.</li>
+<li>Prior efficient attention approaches each picked two of three
+properties: subquadratic compute, content routing, retrieval at
+arbitrary positions. None held all three at the asymptotic limit.</li>
+<li>SubQ’s Subquadratic Sparse Attention (SSA) claims all three.
+Reported 7.2x speedup at 128K growing to 52.2x at 1M against
+FlashAttention 2 on B200 GPUs.</li>
+<li>Quality results are mixed: parity with Opus 4.6 on RULER at 128K
+(95.0%), mid pack on MRCR v2, behind frontier on SWE Bench Verified.
+Independent benchmarks pending.</li>
+<li>If the trilemma actually breaks, RAG and chunking compress.
+Verification, evals, and lifecycle do not get easier. The harness gets
+more, not less, important.</li>
+</ul>
+<h2 id="why-it-matters">Why it matters</h2>
+<p>The shape of the context window decides the shape of the system you
+can build around the model. At 128K tokens, you build a chatbot with
+retrieval. At 1M, you build a coding agent that holds a small repository
+in head. At 12M, if it works, you replace several layers of
+infrastructure with one model call.</p>
+<p>That last sentence is the controversial one. It assumes long context
+is structurally cheap, not just nominally available. Many models
+advertise million token windows. Few are economical to actually use at
+that length, and the engineering economics shape what gets shipped.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-02.png"
+alt="What 12M tokens means" />
+<figcaption aria-hidden="true">What 12M tokens means</figcaption>
+</figure>
+<p>The cost of working around the limit is paid in engineering. You
+build a vector database. You write chunking strategies. You add a
+retrieval layer in front of the model. You orchestrate multi step agents
+to assemble information one slice at a time. Each layer is useful. Each
+layer is also a tax paid for one underlying constraint at the model
+level.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-03.png"
+alt="The Workaround Stack" />
+<figcaption aria-hidden="true">The Workaround Stack</figcaption>
+</figure>
+<p>If long context becomes truly cheap (not just available, but cheap
+enough that you would actually use it at production traffic), parts of
+that stack compress. The promise of SubQ, and of any architecture that
+breaks the trilemma, is that this compression becomes economically
+inevitable rather than just technically possible.</p>
+<h2 id="the-foundation-why-dense-attention-is-expensive">The foundation:
+why dense attention is expensive</h2>
+<p>Attention is the operation that lets a transformer relate tokens to
+each other. For one position to update once, it has to ask: which other
+tokens matter to me, and how much?</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-04.png"
+alt="Attention mechanism" />
+<figcaption aria-hidden="true">Attention mechanism</figcaption>
+</figure>
+<p>Each query token scores its relevance against every other token (the
+keys), then aggregates the values weighted by those scores. This is a
+useful operation. It is also an expensive one.</p>
+<p>To process a sequence of length n, attention computes an n by n
+matrix. Every cell is a score between two tokens. The number of
+comparisons is n squared.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-05.png"
+alt="All pairs grid" />
+<figcaption aria-hidden="true">All pairs grid</figcaption>
+</figure>
+<p>Doubling tokens (8 to 16) multiplies comparisons by four (64 to 256).
+The pattern looks fine at small sizes. It does not look fine at
+production scale.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-06.png"
+alt="Cost of going long" />
+<figcaption aria-hidden="true">Cost of going long</figcaption>
+</figure>
+<p>A 1 million token sequence requires roughly a trillion pairwise
+scores per attention layer. Multiply by 32 to 96 layers in a real model.
+This is one forward pass. The math has been the central engineering
+constraint of the field since 2017.</p>
+<p>In 2022, FlashAttention from Tri Dao reorganized how this work runs
+on a GPU. By avoiding the materialization of the full attention matrix
+in memory and tiling the computation, FlashAttention drove down wall
+clock time substantially.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-07.png"
+alt="FlashAttention is constant factor" />
+<figcaption aria-hidden="true">FlashAttention is constant
+factor</figcaption>
+</figure>
+<p>But the work itself did not shrink. FlashAttention executes the same
+n squared comparisons more efficiently. The shape of the curve stays the
+same. At 1M tokens, FlashAttention is much faster than the naive
+version, and it is still in the regime where doubling context quadruples
+cost.</p>
+<p>This is the constraint that everything downstream of the model has to
+compensate for.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-08.png"
+alt="Routing around the wall" />
+<figcaption aria-hidden="true">Routing around the wall</figcaption>
+</figure>
+<p>Vector databases, chunking, RAG retrieval, and agent orchestration
+are not features. They are detours around the quadratic wall. Each is
+engineering work paid as interest on the model’s underlying constraint.
+The wall stays. The detours are everything you have to maintain.</p>
+<h2 id="approach-1-fixed-pattern-sparse-attention">Approach 1: fixed
+pattern sparse attention</h2>
+<p>The first wave of attempts to break the wall was structural. If most
+of the attention scores are small or near zero anyway, why compute all
+of them? Restrict attention to a fixed pattern of positions, decided in
+advance.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-09.png"
+alt="Three sparse patterns" />
+<figcaption aria-hidden="true">Three sparse patterns</figcaption>
+</figure>
+<p>Three patterns dominate the literature: sliding windows (each token
+attends to a local neighborhood), dilated patterns (skip every k
+positions to reach further at lower density), and strided or global
+patterns (a few designated positions every token can see). Each is a
+different prior on what positions matter. All are cheap to compute. None
+are content aware.</p>
+<p>Of the three, sliding window attention is the simplest and most
+studied.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-10.png"
+alt="Sliding window close up" />
+<figcaption aria-hidden="true">Sliding window close up</figcaption>
+</figure>
+<p>A 12 token sequence with full attention requires 144 cells. With a
+window of size 3, only about 36 cells are computed. Cost grows as O(n ×
+w) where w is window size. Linear in n.</p>
+<p>When Mistral 7B shipped in September 2023, sliding window attention
+was a leading bet on efficient long context. The architecture is a clean
+exemplar of the fixed pattern approach.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-11.png"
+alt="Mistral 7B specs" />
+<figcaption aria-hidden="true">Mistral 7B specs</figcaption>
+</figure>
+<p>The model paired a 4,096 token sliding window with 32 stacked layers.
+Effective reach was extended to roughly 131,072 tokens through layer
+stacking. Information at one position propagates to distant positions by
+passing through one window per layer.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-12.png"
+alt="Multi hop reach" />
+<figcaption aria-hidden="true">Multi hop reach</figcaption>
+</figure>
+<p>Reach is purchased through depth, not directly. Each layer adds one
+window of effective range. A token at position 100 reaches a token at
+position 8000 over five hops, each hop covering about 1,580 tokens.</p>
+<p>This works well when the multi hop chain is reliable. It fails when
+relevant evidence sits outside the window pattern and the chain misses
+it.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-13.png"
+alt="Blind spot" />
+<figcaption aria-hidden="true">Blind spot</figcaption>
+</figure>
+<p>Position based routing decides where to look before knowing what to
+look for. If the relevant evidence is at position 320 and the query is
+at position 5000, no single attention layer connects them directly. The
+model relies on intermediate tokens to carry the information across, and
+if the chain is weak, the information stays invisible. Mistral 7B was a
+pioneer at the time. Several years on, the field has continued to
+explore other approaches.</p>
+<h2 id="approach-2-state-space-and-linear-attention">Approach 2: state
+space and linear attention</h2>
+<p>If pairwise attention is too expensive, drop pairwise comparison
+entirely. State space models replace the attention matrix with a hidden
+state that updates sequentially.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-14.png"
+alt="State propagation" />
+<figcaption aria-hidden="true">State propagation</figcaption>
+</figure>
+<p>Each token, on arrival, updates a fixed size state vector. There is
+no n by n grid. Cost grows linearly with sequence length. This was the
+structural promise of architectures like Linear Attention, S4, and
+eventually Mamba.</p>
+<p>Pure state space models update the state uniformly. Each token
+influences the state in roughly the same way. This is suboptimal. Some
+tokens (a sudden topic shift, a numeric value, a named entity) deserve
+more weight than others. Mamba, introduced by Albert Gu and Tri Dao in
+late 2023, added content gating to the state update. The model decides
+per token how much each input influences the state.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-15.png"
+alt="Mamba selective updates" />
+<figcaption aria-hidden="true">Mamba selective updates</figcaption>
+</figure>
+<p>A sentence like “the price is $42 per unit” should not update the
+state evenly. The numeric value matters more than the article. Mamba
+routes more update strength to the high signal tokens. Linear scaling
+stays. Selectivity gets added.</p>
+<p>Codestral Mamba, released in July 2024, was one of the early
+production scale Mamba based models.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-16.png"
+alt="Codestral Mamba specs" />
+<figcaption aria-hidden="true">Codestral Mamba specs</figcaption>
+</figure>
+<p>The model demonstrated that a pure state space backbone could handle
+code generation at competitive quality, with linear inference time. It
+tested at 256K context. The release validated the SSM family as
+production viable for at least one workload class. Another early bet in
+the efficient attention space. The field has continued to evolve
+since.</p>
+<p>The constraint that comes with state space models is fundamental. The
+state has fixed capacity. Every new token has to fit into the same
+container.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-17.png"
+alt="Capacity ceiling" />
+<figcaption aria-hidden="true">Capacity ceiling</figcaption>
+</figure>
+<p>At 10K tokens, the state can carry the full sequence. At 100K, it
+carries a summary. At 1M, it carries a compression. At 10M, the
+compression is so aggressive that specific facts become probabilistic to
+recover.</p>
+<p>This shows up in benchmarks as recall decay.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-18.png"
+alt="Recall decay" />
+<figcaption aria-hidden="true">Recall decay</figcaption>
+</figure>
+<p>For an exact fact at distance d from the current token, recall
+accuracy drops as d grows. Gist and structure survive. Specific values
+introduced far back in the sequence become harder to recover unchanged.
+Needle in haystack tasks become probabilistic. Mamba style models are
+linear and content aware. They are not designed for arbitrary position
+retrieval at very long distances.</p>
+<h2 id="approach-3-hybrid-architectures">Approach 3: hybrid
+architectures</h2>
+<p>If state space models compress too aggressively for some workloads,
+and dense attention is too expensive, the obvious idea is to mix them.
+Use efficient layers for most of the model. Use a handful of dense
+layers to preserve retrieval.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-19.png"
+alt="Hybrid layer mix" />
+<figcaption aria-hidden="true">Hybrid layer mix</figcaption>
+</figure>
+<p>Recent hybrid models like Jamba interleave layer types. The split
+varies: 1 dense layer per 4, or 1 per 8, or only at strategic depths in
+the stack. The intuition is that the efficient layers carry the bulk of
+computation while the dense layers handle the retrieval that pure SSMs
+struggle with.</p>
+<p>The math here is interesting. The efficient layers carry most of the
+parameter count. The dense layers carry most of the asymptotic
+compute.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-20.png"
+alt="Where compute goes" />
+<figcaption aria-hidden="true">Where compute goes</figcaption>
+</figure>
+<p>At moderate context (128K) with 1 dense layer per 4, the dense layers
+might consume 60% of attention compute. Already disproportionate. At 1M
+context, the same configuration sees dense layers consume more than 90%
+of compute. The few quadratic layers swamp the cost savings of the many
+linear layers.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-21.png"
+alt="Hybrids buy time" />
+<figcaption aria-hidden="true">Hybrids buy time</figcaption>
+</figure>
+<p>The cost curve still bends quadratically. It bends later, but it
+bends. A hybrid model is a constant factor improvement over a fully
+dense one. At sufficiently long context, the fully dense curve and the
+hybrid curve converge in shape, even if they sit at different absolute
+levels.</p>
+<p>A hybrid architecture is a real engineering improvement. It does not
+change the asymptotic regime. Asymptotic behavior is what matters at the
+long context lengths where this conversation is interesting.</p>
+<h2 id="approach-4-deepseek-sparse-attention">Approach 4: DeepSeek
+Sparse Attention</h2>
+<p>The most recent prior attempt before SubQ is DeepSeek’s Sparse
+Attention, introduced with the DeepSeek V3.2 release. DSA looks like it
+solves the problem. It does not, quite.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-22.png"
+alt="DSA architecture" />
+<figcaption aria-hidden="true">DSA architecture</figcaption>
+</figure>
+<p>DSA introduces a lightning indexer. The indexer scores every query
+against every key, but with a smaller per pair operation than full
+attention. After scoring, the indexer selects the top k positions. A
+sparse attention pass then runs only over the selected keys.</p>
+<p>This sounds subquadratic. It is not.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-23.png"
+alt="Hidden quadratic" />
+<figcaption aria-hidden="true">Hidden quadratic</figcaption>
+</figure>
+<p>Dense attention is O(n²) full attention: heavy operation per pair,
+every pair computed. DSA is O(n²) indexer plus O(nk) sparse: light
+operation per pair, but still every pair. The number of pairs scored has
+not changed. Only the per pair cost. Complexity has been moved, not
+removed.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-24.png"
+alt="DSA bends back up" />
+<figcaption aria-hidden="true">DSA bends back up</figcaption>
+</figure>
+<p>DSA delivers strong speedups at moderate context lengths because the
+indexer’s per pair cost is small. At very long context, the n squared
+term dominates again. The architecture wins time. It does not change the
+asymptotic regime. A real improvement at every length tested. Still
+O(n²) at the limit.</p>
+<h2 id="approach-5-ssa-what-subq-claims">Approach 5: SSA (what SubQ
+claims)</h2>
+<p>This is the architectural claim that distinguishes SubQ from
+everything that came before.</p>
+<p>Subquadratic Sparse Attention selects which positions to attend to
+based on content, but the selection itself is subquadratic. The
+architecture does not score every (q, k) pair as a precondition to
+choosing the relevant ones.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-25.png"
+alt="SSA mechanism" />
+<figcaption aria-hidden="true">SSA mechanism</figcaption>
+</figure>
+<p>The SSA selector narrows the candidate set through structures that
+scale better than n². Hash based lookup, hierarchical clustering,
+learned routing: the public technical paper from Subquadratic describes
+the mechanism in detail. The selected positions can come from anywhere
+in the sequence. Selection is content driven. The mechanism is what
+differentiates SSA from DSA: in DSA, the indexer still touches every
+pair (with a cheaper operation per pair). In SSA, the selector reaches
+the right positions without ever scanning all of them.</p>
+<p>If the claim holds, SSA is the first architecture to deliver all
+three trilemma properties at once.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-26.png"
+alt="Three properties checklist" />
+<figcaption aria-hidden="true">Three properties checklist</figcaption>
+</figure>
+<p>Dense attention is content routed and arbitrary positions, but
+expensive. Sliding window is cheap and arbitrary positions
+(asymptotically, through stacking), but blind to content outside the
+pattern. State space is cheap and content routed, but compresses
+arbitrary positions away. Hybrids and DSA are improvements, but neither
+is asymptotically subquadratic. SSA, as claimed, is all three.</p>
+<p>The reported speedups are aggressive.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-27.png"
+alt="SSA speedup" />
+<figcaption aria-hidden="true">SSA speedup</figcaption>
+</figure>
+<p>On B200 GPUs, comparing SSA against FlashAttention 2: 7.2x faster at
+128K, 13.2x at 256K, 23.0x at 512K, 52.2x at 1M. The advantage gets
+larger exactly where long context becomes most valuable. These numbers
+are reported by Subquadratic. Independent verification is pending.</p>
+<p>Wall clock speedup depends on hardware. Hardware independent: FLOP
+reduction.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-28.png"
+alt="FLOP reduction" />
+<figcaption aria-hidden="true">FLOP reduction</figcaption>
+</figure>
+<p>At 128K, SSA performs roughly 1/8 the attention FLOPs of dense
+attention. At 1M, the ratio grows to 1/62.5. Cost growth is linear
+instead of quadratic. The gap widens with context.</p>
+<p>Quality benchmarks are mixed.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-29.png"
+alt="Benchmark spread" />
+<figcaption aria-hidden="true">Benchmark spread</figcaption>
+</figure>
+<p>On RULER at 128K, SubQ scores 95.0%, in parity with Claude Opus 4.6
+at 94.8%. On MRCR v2 (multi evidence integration), SubQ scores 65.9%,
+behind Opus 4.6 (78.3%) and GPT 5.5 (74.0%) but ahead of GPT 5.4
+(36.6%). On SWE Bench Verified, SubQ scores 81.8%, behind Opus 4.7 at
+87.6% but ahead of Opus 4.6 at 80.8%. The picture is uneven: strong long
+context retrieval, mid pack multi document reasoning, competitive but
+not leading agentic coding.</p>
+<p>The CTO of Subquadratic, Alex Whedon, has confirmed publicly that the
+model uses an open weights base (Kimi or DeepSeek were named as
+candidates) as a starting point for training, with SSA grafted onto the
+architecture. Post training is Subquadratic’s own. A comprehensive model
+card is forthcoming.</p>
+<h2 id="the-trilemma-made-explicit">The trilemma, made explicit</h2>
+<p>Three properties define the design space for efficient attention.
+Subquadratic compute (cost grows slower than n²). Content routing (the
+model decides what to attend to based on what it sees, not where things
+sit). Arbitrary position retrieval (the model can recover specific
+information from anywhere in the sequence, including the deep past).</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-30.png"
+alt="Trilemma triangle" />
+<figcaption aria-hidden="true">Trilemma triangle</figcaption>
+</figure>
+<p>Each prior approach picks two of three. Sliding window: subquadratic
+and arbitrary positions (through stacking), not content routed. State
+space: subquadratic and content routed, not arbitrary positions. Hybrid:
+content routed and arbitrary, but quadratic at the limit. DSA: content
+routed and arbitrary, but quadratic at the limit. Dense attention:
+content routed and arbitrary, but emphatically not subquadratic.</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-31.png"
+alt="Comparison matrix" />
+<figcaption aria-hidden="true">Comparison matrix</figcaption>
+</figure>
+<p>The interior of the triangle is where SSA claims to sit. If the claim
+holds, this is the first time all three corners get held simultaneously
+at the asymptotic limit. That is the architectural claim worth tracking.
+The benchmarks, the open weights base, the specific MRCR v2 number:
+those are details. Whether the trilemma actually breaks is the
+structural question.</p>
+<h2 id="what-changes-if-the-trilemma-breaks">What changes if the
+trilemma breaks</h2>
+<p>Suppose for a moment that SubQ specifically delivers, or that someone
+else delivers SSA’s properties soon. What changes?</p>
+<figure>
+<img
+src="https://raw.githubusercontent.com/Cozypet/subq-field-map/main/diagrams/diagram-32.png"
+alt="What compresses, what stays" />
+<figcaption aria-hidden="true">What compresses, what stays</figcaption>
+</figure>
+<p>What compresses: RAG retrieval pipelines, chunking strategies, vector
+databases (for some uses), and multi agent orchestration whose primary
+purpose is to shuffle context in and out of a small window. These exist
+to compensate for the model’s limited reach. If the model’s reach is no
+longer limited, the compensating layers compress accordingly. Some of
+this infrastructure goes away. Most of it gets reduced to specific cases
+where it still earns its place.</p>
+<p>What stays the same or gets harder: verification of long context
+outputs, evals across context lengths, cost management at scale, and
+lifecycle and regression tracking. A 12 million token forward pass
+produces a 12 million token decision space. Verifying that the model
+correctly used all that context is harder, not easier, than verifying a
+128K decision. The harness gets more, not less, important.</p>
+<p>This is the part that does not get said often enough in the launch
+coverage. A bigger window does not mean less infrastructure. It means
+different infrastructure. The kind of work the surrounding system does
+shifts. The total amount does not necessarily shrink.</p>
+<p>SubQ specifically may or may not deliver. The benchmarks are reported
+by the vendor. The model card is forthcoming. Independent evaluation is
+the next milestone, and the gap between vendor numbers and independent
+reproduction is where most architectural claims get tested. But the
+trilemma question survives the answer either way. If SubQ delivers on
+its claim, the field has a new baseline. If SubQ does not, the next
+attempt will inherit the same target. Either way, the question of
+whether all three corners can be held simultaneously is now active in a
+way it has not been since 2017.</p>
+<h2 id="credits-further-reading">Credits &amp; further reading</h2>
+<ul>
+<li><a href="https://subq.ai/introducing-subq">Introducing SubQ (May
+2026)</a> the original product introduction from Subquadratic</li>
+<li><a href="https://subq.ai/how-ssa-makes-long-context-practical">How
+SSA makes long context practical</a> the technical paper describing the
+architecture</li>
+<li><a href="https://venturebeat.com/">VentureBeat coverage of the SubQ
+launch</a> launch reporting and reception</li>
+<li><a href="https://arxiv.org/abs/2205.14135">FlashAttention paper</a>
+Dao et al, the constant factor improvement that became standard</li>
+<li><a href="https://arxiv.org/abs/2310.06825">Mistral 7B paper</a>
+sliding window attention as production architecture (September
+2023)</li>
+<li><a href="https://arxiv.org/abs/2312.00752">Mamba paper</a> Gu and
+Dao, selective state space models (December 2023)</li>
+<li><a href="https://mistral.ai/news/codestral-mamba/">Codestral Mamba
+release notes</a> early production scale Mamba (July 2024)</li>
+<li>DeepSeek V3.2 paper DSA architecture and the lightning indexer
+(October 2025)</li>
+</ul>
+
+</body>
+</html>
